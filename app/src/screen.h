@@ -203,6 +203,10 @@ sc_screen_set_paused(struct sc_screen *screen, bool paused);
 void
 sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event);
 
+// consume and render the latest pending video frame
+void
+sc_screen_handle_new_frame(struct sc_screen *screen);
+
 // run the event loop once the device is disconnected
 void
 sc_screen_handle_disconnection(struct sc_screen *screen);

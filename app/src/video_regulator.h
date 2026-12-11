@@ -35,6 +35,7 @@ struct sc_delayed_packet {
 };
 
 struct sc_delayed_packet_queue SC_VECDEQUE(struct sc_delayed_packet);
+struct sc_vr_frame_pool SC_VECDEQUE(AVFrame *);
 
 struct sc_video_regulator {
     struct sc_frame_source frame_source; // frame source trait
@@ -52,6 +53,7 @@ struct sc_video_regulator {
 
     struct sc_clock clock;
     struct sc_delayed_packet_queue queue;
+    struct sc_vr_frame_pool free_frames;
     bool stopped;
 };
 

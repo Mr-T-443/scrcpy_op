@@ -510,10 +510,15 @@ sc_screen_frame_sink_push(struct sc_frame_sink *sink, const AVFrame *frame) {
         // The SC_EVENT_NEW_FRAME triggered for the previous frame will consume
         // this new frame instead
     } else {
-        // Post the event on the UI thread
-        bool ok = sc_push_event(SC_EVENT_NEW_FRAME);
-        if (!ok) {
-            return SC_SINK_KO;
+        // Post the event on the UI thread (fast eventfd wakeup on Linux X11)
+#ifdef __linux__
+        if (!sc_event_wakeup_notify_frame())
+#endif
+        {
+            bool ok = sc_push_event(SC_EVENT_NEW_FRAME);
+            if (!ok) {
+                return SC_SINK_KO;
+            }
         }
     }
 
@@ -1199,6 +1204,14 @@ sc_disconnect_on_timeout(struct sc_disconnect *d, void *userdata) {
 }
 
 void
+sc_screen_handle_new_frame(struct sc_screen *screen) {
+    bool ok = sc_screen_update_frame(screen);
+    if (!ok) {
+        LOGE("Frame update failed");
+    }
+}
+
+void
 sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
     switch (event->type) {
         case SC_EVENT_OPEN_WINDOW: {
@@ -1219,13 +1232,9 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
             sc_screen_render(screen, false);
             return;
         }
-        case SC_EVENT_NEW_FRAME: {
-            bool ok = sc_screen_update_frame(screen);
-            if (!ok) {
-                LOGE("Frame update failed\n");
-            }
+        case SC_EVENT_NEW_FRAME:
+            sc_screen_handle_new_frame(screen);
             return;
-        }
         case SDL_EVENT_WINDOW_EXPOSED:
             sc_screen_render(screen, true);
             return;

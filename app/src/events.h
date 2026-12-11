@@ -48,4 +48,20 @@ sc_run_on_main_thread(sc_runnable_fn run, void *userdata, bool wait_complete);
 void
 sc_main_thread_stop(void);
 
+#ifdef __linux__
+// Fast eventfd wakeup path for Linux X11 event loop (avoids per-frame
+// XSendEvent/XFlush round-trips and DBus polling on video frames).
+void
+sc_event_wakeup_set_fd(int fd);
+
+bool
+sc_event_wakeup_notify_frame(void);
+
+bool
+sc_event_wakeup_consume_frame(void);
+
+bool
+sc_event_wakeup_consume_runnable(void);
+#endif
+
 #endif

@@ -7,6 +7,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <SDL3/SDL.h>
+#ifdef __linux__
+# include <errno.h>
+# include <poll.h>
+# include <sys/eventfd.h>
+# include <unistd.h>
+#endif
 
 #ifdef _WIN32
 // not needed here, but winsock2.h must never be included AFTER windows.h
@@ -117,49 +123,214 @@ sdl_configure_ctrl_c_windows(void) {
 }
 #endif // _WIN32
 
+#ifdef __linux__
+typedef int (*sc_x11_conn_num_fn)(void *);
+typedef int (*sc_x11_events_queued_fn)(void *, int);
+
+struct sc_x11_wakeup {
+    int efd;
+    int xfd;
+    void *x_display;
+    SDL_SharedObject *x11_lib;
+    sc_x11_events_queued_fn x_events_queued;
+};
+
+static void
+sc_x11_wakeup_init(struct sc_x11_wakeup *w, SDL_Window *window) {
+    w->efd = -1;
+    w->xfd = -1;
+    w->x_display = NULL;
+    w->x11_lib = NULL;
+    w->x_events_queued = NULL;
+
+    const char *disable_env = getenv("SCRCPY_NO_EVENTFD");
+    if (disable_env && disable_env[0] == '1') {
+        return;
+    }
+
+    SDL_PropertiesID props = SDL_GetWindowProperties(window);
+    if (!props) {
+        return;
+    }
+    void *dpy = SDL_GetPointerProperty(props,
+                                       SDL_PROP_WINDOW_X11_DISPLAY_POINTER,
+                                       NULL);
+    if (!dpy) {
+        return;
+    }
+
+    SDL_SharedObject *lib = SDL_LoadObject("libX11.so.6");
+    if (!lib) {
+        return;
+    }
+
+    sc_x11_conn_num_fn conn_num =
+        (sc_x11_conn_num_fn) SDL_LoadFunction(lib, "XConnectionNumber");
+    sc_x11_events_queued_fn events_queued =
+        (sc_x11_events_queued_fn) SDL_LoadFunction(lib, "XEventsQueued");
+    if (!conn_num || !events_queued) {
+        SDL_UnloadObject(lib);
+        return;
+    }
+
+    int xfd = conn_num(dpy);
+    if (xfd < 0) {
+        SDL_UnloadObject(lib);
+        return;
+    }
+
+    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd < 0) {
+        SDL_UnloadObject(lib);
+        return;
+    }
+
+    w->efd = efd;
+    w->xfd = xfd;
+    w->x_display = dpy;
+    w->x11_lib = lib;
+    w->x_events_queued = events_queued;
+    sc_event_wakeup_set_fd(efd);
+}
+
+static void
+sc_x11_wakeup_destroy(struct sc_x11_wakeup *w) {
+    if (w->efd >= 0) {
+        sc_event_wakeup_set_fd(-1);
+        close(w->efd);
+        w->efd = -1;
+    }
+    if (w->x11_lib) {
+        SDL_UnloadObject(w->x11_lib);
+        w->x11_lib = NULL;
+    }
+}
+#endif
+
+static bool
+handle_sdl_event(struct scrcpy *s, bool has_screen, bool has_audio_player,
+                 const SDL_Event *event, enum scrcpy_exit_code *exit_code) {
+    switch (event->type) {
+        case SC_EVENT_DEVICE_DISCONNECTED:
+            LOGW("Device disconnected");
+            if (has_screen) {
+                sc_screen_handle_event(&s->screen, event);
+            }
+            *exit_code = SCRCPY_EXIT_DISCONNECTED;
+            return false;
+        case SC_EVENT_DEMUXER_ERROR:
+            LOGE("Demuxer error");
+            *exit_code = SCRCPY_EXIT_FAILURE;
+            return false;
+        case SC_EVENT_CONTROLLER_ERROR:
+            LOGE("Controller error");
+            *exit_code = SCRCPY_EXIT_FAILURE;
+            return false;
+        case SC_EVENT_DECODER_ERROR:
+            LOGE("Decoder error");
+            *exit_code = SCRCPY_EXIT_FAILURE;
+            return false;
+        case SC_EVENT_RECORDER_ERROR:
+            LOGE("Recorder error");
+            *exit_code = SCRCPY_EXIT_FAILURE;
+            return false;
+        case SC_EVENT_AOA_OPEN_ERROR:
+            LOGE("AOA open error");
+            *exit_code = SCRCPY_EXIT_FAILURE;
+            return false;
+        case SC_EVENT_TIME_LIMIT_REACHED:
+            LOGI("Time limit reached");
+            *exit_code = SCRCPY_EXIT_SUCCESS;
+            return false;
+        case SC_EVENT_AUDIO_IDLE:
+            if (has_audio_player) {
+                sc_audio_player_handle_idle(&s->audio_player);
+            }
+            return true;
+        case SDL_EVENT_QUIT:
+            LOGD("User requested to quit");
+            *exit_code = SCRCPY_EXIT_SUCCESS;
+            return false;
+        default:
+            if (has_screen) {
+                sc_screen_handle_event(&s->screen, event);
+            }
+            return true;
+    }
+}
+
 static enum scrcpy_exit_code
-event_loop(struct scrcpy *s, bool has_screen, bool has_audio_player) {
+event_loop(struct scrcpy *s, bool has_screen, bool has_audio_player
+#ifdef __linux__
+           , const struct sc_x11_wakeup *x11_wakeup
+#endif
+) {
     SDL_Event event;
+    enum scrcpy_exit_code exit_code = SCRCPY_EXIT_FAILURE;
+
+#ifdef __linux__
+    if (x11_wakeup && x11_wakeup->efd >= 0) {
+        struct pollfd pfds[2] = {
+            { .fd = x11_wakeup->efd, .events = POLLIN },
+            { .fd = x11_wakeup->xfd, .events = POLLIN },
+        };
+
+        SDL_PumpEvents();
+
+        for (;;) {
+            // 1. Drain any already-queued SDL events first (including
+            // SC_EVENT_OPEN_WINDOW, quit, input, resize, audio idle)
+            while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_FIRST,
+                                  SDL_EVENT_LAST) > 0) {
+                if (!handle_sdl_event(s, has_screen, has_audio_player, &event,
+                                      &exit_code)) {
+                    return exit_code;
+                }
+            }
+
+            // 2. Render pending video frame directly without X11/DBus roundtrip
+            if (has_screen && s->screen.window_shown
+                    && sc_event_wakeup_consume_frame()) {
+                sc_screen_handle_new_frame(&s->screen);
+                continue;
+            }
+
+            // 3. Check in-memory X11/XCB queue (0 syscalls) and main-thread
+            // runnables before sleeping
+            if (x11_wakeup->x_events_queued(x11_wakeup->x_display, 0) > 0
+                    || sc_event_wakeup_consume_runnable()) {
+                SDL_PumpEvents();
+                continue;
+            }
+
+            int r = poll(pfds, 2, 100);
+            if (r < 0) {
+                if (errno == EINTR) {
+                    SDL_PumpEvents();
+                    continue;
+                }
+                LOGE("poll() failed: %s", strerror(errno));
+                return SCRCPY_EXIT_FAILURE;
+            }
+
+            if (r > 0 && (pfds[0].revents & POLLIN)) {
+                uint64_t val;
+                ssize_t n = read(x11_wakeup->efd, &val, sizeof(val));
+                (void) n;
+            }
+
+            if (r == 0 || (pfds[1].revents & (POLLIN | POLLERR | POLLHUP))) {
+                SDL_PumpEvents();
+            }
+        }
+    }
+#endif
+
     while (SDL_WaitEvent(&event)) {
         do {
-            switch (event.type) {
-                case SC_EVENT_DEVICE_DISCONNECTED:
-                    LOGW("Device disconnected");
-                    if (has_screen) {
-                        sc_screen_handle_event(&s->screen, &event);
-                    }
-                    return SCRCPY_EXIT_DISCONNECTED;
-                case SC_EVENT_DEMUXER_ERROR:
-                    LOGE("Demuxer error");
-                    return SCRCPY_EXIT_FAILURE;
-                case SC_EVENT_CONTROLLER_ERROR:
-                    LOGE("Controller error");
-                    return SCRCPY_EXIT_FAILURE;
-                case SC_EVENT_DECODER_ERROR:
-                    LOGE("Decoder error");
-                    return SCRCPY_EXIT_FAILURE;
-                case SC_EVENT_RECORDER_ERROR:
-                    LOGE("Recorder error");
-                    return SCRCPY_EXIT_FAILURE;
-                case SC_EVENT_AOA_OPEN_ERROR:
-                    LOGE("AOA open error");
-                    return SCRCPY_EXIT_FAILURE;
-                case SC_EVENT_TIME_LIMIT_REACHED:
-                    LOGI("Time limit reached");
-                    return SCRCPY_EXIT_SUCCESS;
-                case SC_EVENT_AUDIO_IDLE:
-                    if (has_audio_player) {
-                        sc_audio_player_handle_idle(&s->audio_player);
-                    }
-                    break;
-                case SDL_EVENT_QUIT:
-                    LOGD("User requested to quit");
-                    return SCRCPY_EXIT_SUCCESS;
-                default:
-                    if (has_screen) {
-                        sc_screen_handle_event(&s->screen, &event);
-                    }
-                    break;
+            if (!handle_sdl_event(s, has_screen, has_audio_player, &event,
+                                  &exit_code)) {
+                return exit_code;
             }
         } while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_FIRST,
                                 SDL_EVENT_LAST) > 0);
@@ -429,6 +600,9 @@ scrcpy(struct scrcpy_options *options) {
     bool timeout_initialized = false;
     bool timeout_started = false;
     bool disconnected = false;
+#ifdef __linux__
+    struct sc_x11_wakeup x11_wakeup = { .efd = -1, .xfd = -1 };
+#endif
 
     struct sc_acksync *acksync = NULL;
 
@@ -856,6 +1030,12 @@ aoa_complete:
             goto end;
         }
         screen_initialized = true;
+
+#ifdef __linux__
+        if (options->gamepad_input_mode == SC_GAMEPAD_INPUT_MODE_DISABLED) {
+            sc_x11_wakeup_init(&x11_wakeup, s->screen.window);
+        }
+#endif
     }
 
     bool needs_video_decoder = options->video_playback;
@@ -1048,7 +1228,11 @@ aoa_complete:
         }
     }
 
-    ret = event_loop(s, options->window, audio_player_initialized);
+    ret = event_loop(s, options->window, audio_player_initialized
+#ifdef __linux__
+                     , &x11_wakeup
+#endif
+    );
 
     // Reject all new runnables, and execute the pending ones now
     // (they could access memory that will be cleaned up below)
@@ -1220,6 +1404,10 @@ end:
     if (server_started) {
         sc_server_join(&s->server);
     }
+
+#ifdef __linux__
+    sc_x11_wakeup_destroy(&x11_wakeup);
+#endif
 
     sc_server_destroy(&s->server);
 

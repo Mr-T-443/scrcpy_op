@@ -10,13 +10,18 @@
 #define DOWNCAST(SINK) container_of(SINK, struct sc_video_regulator, frame_sink)
 
 static bool
-sc_delayed_packet_init_frame(struct sc_delayed_packet *dpacket,
+sc_delayed_packet_init_frame(struct sc_video_regulator *vr,
+                             struct sc_delayed_packet *dpacket,
                              const AVFrame *frame) {
     dpacket->type = SC_DELAYED_PACKET_TYPE_FRAME;
-    dpacket->frame = av_frame_alloc();
-    if (!dpacket->frame) {
-        LOG_OOM();
-        return false;
+    if (!sc_vecdeque_is_empty(&vr->free_frames)) {
+        dpacket->frame = sc_vecdeque_pop(&vr->free_frames);
+    } else {
+        dpacket->frame = av_frame_alloc();
+        if (!dpacket->frame) {
+            LOG_OOM();
+            return false;
+        }
     }
 
     if (av_frame_ref(dpacket->frame, frame)) {
@@ -40,6 +45,32 @@ sc_delayed_packet_destroy(struct sc_delayed_packet *dpacket) {
     if (dpacket->type == SC_DELAYED_PACKET_TYPE_FRAME) {
         av_frame_unref(dpacket->frame);
         av_frame_free(&dpacket->frame);
+    }
+}
+
+static void
+sc_delayed_packet_recycle(struct sc_video_regulator *vr,
+                          struct sc_delayed_packet *dpacket) {
+    if (dpacket->type != SC_DELAYED_PACKET_TYPE_FRAME) {
+        return;
+    }
+    av_frame_unref(dpacket->frame);
+    sc_mutex_lock(&vr->mutex);
+    if (!vr->stopped && sc_vecdeque_size(&vr->free_frames) < 16) {
+        if (!sc_vecdeque_push(&vr->free_frames, dpacket->frame)) {
+            av_frame_free(&dpacket->frame);
+        }
+    } else {
+        av_frame_free(&dpacket->frame);
+    }
+    sc_mutex_unlock(&vr->mutex);
+}
+
+static void
+sc_vr_frame_pool_clear(struct sc_vr_frame_pool *pool) {
+    while (!sc_vecdeque_is_empty(pool)) {
+        AVFrame *f = sc_vecdeque_pop(pool);
+        av_frame_free(&f);
     }
 }
 
@@ -104,7 +135,7 @@ run_buffering(void *data) {
                                                         &dpacket.session);
         }
 
-        sc_delayed_packet_destroy(&dpacket);
+        sc_delayed_packet_recycle(vr, &dpacket);
         if (result != SC_SINK_OK) {
             if (result == SC_SINK_KO) {
                 LOGE("Delayed packet could not be pushed, stopping");
@@ -121,11 +152,12 @@ run_buffering(void *data) {
 stopped:
     assert(vr->stopped);
 
-    // Flush queue
+    // Flush queue and frame pool
     while (!sc_vecdeque_is_empty(&vr->queue)) {
         struct sc_delayed_packet *dpacket = sc_vecdeque_popref(&vr->queue);
         sc_delayed_packet_destroy(dpacket);
     }
+    sc_vr_frame_pool_clear(&vr->free_frames);
 
     LOGD("Buffering thread ended");
 
@@ -142,6 +174,7 @@ sc_video_regulator_frame_sink_open(struct sc_frame_sink *sink,
 
     sc_clock_init(&vr->clock);
     sc_vecdeque_init(&vr->queue);
+    sc_vecdeque_init(&vr->free_frames);
 
     if (!sc_frame_source_sinks_open(&vr->frame_source, ctx, session)) {
         return false;
@@ -166,6 +199,8 @@ sc_video_regulator_frame_sink_close(struct sc_frame_sink *sink) {
 
     sc_frame_source_sinks_close(&vr->frame_source);
 
+    sc_vr_frame_pool_clear(&vr->free_frames);
+    sc_vecdeque_destroy(&vr->free_frames);
     sc_vecdeque_destroy(&vr->queue);
 }
 
@@ -203,8 +238,10 @@ sc_video_regulator_frame_sink_push(struct sc_frame_sink *sink,
         return SC_SINK_KO;
     }
 
-    bool ok = sc_delayed_packet_init_frame(dpacket, frame);
+    bool ok = sc_delayed_packet_init_frame(vr, dpacket, frame);
     if (!ok) {
+        // Roll back the uninitialized slot we just pushed
+        --vr->queue.size;
         sc_mutex_unlock(&vr->mutex);
         LOG_OOM();
         return SC_SINK_KO;
