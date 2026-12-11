@@ -18,12 +18,16 @@ public final class Streamer {
     private static final long PACKET_FLAG_CONFIG = 1L << 62;
     private static final long PACKET_FLAG_KEY_FRAME = 1L << 61;
 
+    private static final int STAGING_BUFFER_SIZE = 256 * 1024;
+
     private final FileDescriptor fd;
     private final Codec codec;
     private final boolean sendStreamMeta;
     private final boolean sendFrameMeta;
 
-    private final ByteBuffer headerBuffer = ByteBuffer.allocate(12);
+    private final ByteBuffer headerBuffer = ByteBuffer.allocateDirect(12);
+    private final ByteBuffer codecIdBuffer = ByteBuffer.allocateDirect(4);
+    private final ByteBuffer stagingBuffer = ByteBuffer.allocateDirect(STAGING_BUFFER_SIZE);
 
     public Streamer(FileDescriptor fd, Codec codec, boolean sendCodecMeta, boolean sendFrameMeta) {
         this.fd = fd;
@@ -38,19 +42,19 @@ public final class Streamer {
 
     public void writeAudioHeader() throws IOException {
         if (sendStreamMeta) {
-            ByteBuffer buffer = ByteBuffer.allocate(4);
-            buffer.putInt(codec.getId());
-            buffer.flip();
-            IO.writeFully(fd, buffer);
+            codecIdBuffer.clear();
+            codecIdBuffer.putInt(codec.getId());
+            codecIdBuffer.flip();
+            IO.writeFully(fd, codecIdBuffer);
         }
     }
 
     public void writeVideoHeader() throws IOException {
         if (sendStreamMeta) {
-            ByteBuffer buffer = ByteBuffer.allocate(4);
-            buffer.putInt(codec.getId());
-            buffer.flip();
-            IO.writeFully(fd, buffer);
+            codecIdBuffer.clear();
+            codecIdBuffer.putInt(codec.getId());
+            codecIdBuffer.flip();
+            IO.writeFully(fd, codecIdBuffer);
         }
     }
 
@@ -75,7 +79,19 @@ public final class Streamer {
         }
 
         if (sendFrameMeta) {
-            writeFrameMeta(fd, buffer.remaining(), pts, config, keyFrame);
+            int packetSize = buffer.remaining();
+            if (12 + packetSize <= stagingBuffer.capacity()) {
+                // Coalesce 12-byte frame header and payload into a single Os.write() syscall
+                long ptsAndFlags = computePtsAndFlags(pts, config, keyFrame);
+                stagingBuffer.clear();
+                stagingBuffer.putLong(ptsAndFlags);
+                stagingBuffer.putInt(packetSize);
+                stagingBuffer.put(buffer);
+                stagingBuffer.flip();
+                IO.writeFully(fd, stagingBuffer);
+                return;
+            }
+            writeFrameMeta(fd, packetSize, pts, config, keyFrame);
         }
 
         IO.writeFully(fd, buffer);
@@ -104,20 +120,20 @@ public final class Streamer {
         }
     }
 
+    private static long computePtsAndFlags(long pts, boolean config, boolean keyFrame) {
+        if (config) {
+            return PACKET_FLAG_CONFIG; // non-media data packet
+        }
+        long ptsAndFlags = pts;
+        if (keyFrame) {
+            ptsAndFlags |= PACKET_FLAG_KEY_FRAME;
+        }
+        return ptsAndFlags;
+    }
+
     private void writeFrameMeta(FileDescriptor fd, int packetSize, long pts, boolean config, boolean keyFrame) throws IOException {
         headerBuffer.clear();
-
-        long ptsAndFlags;
-        if (config) {
-            ptsAndFlags = PACKET_FLAG_CONFIG; // non-media data packet
-        } else {
-            ptsAndFlags = pts;
-            if (keyFrame) {
-                ptsAndFlags |= PACKET_FLAG_KEY_FRAME;
-            }
-        }
-
-        headerBuffer.putLong(ptsAndFlags);
+        headerBuffer.putLong(computePtsAndFlags(pts, config, keyFrame));
         headerBuffer.putInt(packetSize);
         headerBuffer.flip();
         IO.writeFully(fd, headerBuffer);

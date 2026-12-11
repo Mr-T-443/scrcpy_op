@@ -112,6 +112,14 @@ public final class DesktopConnection implements Closeable {
             throw e;
         }
 
+        if (videoSocket != null) {
+            try {
+                videoSocket.setSendBufferSize(512 * 1024);
+            } catch (IOException ignored) {
+                // Keep system default if resizing is unsupported
+            }
+        }
+
         return new DesktopConnection(videoSocket, audioSocket, controlSocket);
     }
 

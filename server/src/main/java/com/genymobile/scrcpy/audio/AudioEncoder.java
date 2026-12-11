@@ -19,32 +19,21 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.Process;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.List;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
 
 public final class AudioEncoder implements AsyncProcessor {
 
-    private static class InputTask {
-        private final int index;
+    private static final int QUEUE_CAPACITY = 64;
 
-        InputTask(int index) {
-            this.index = index;
-        }
-    }
-
-    private static class OutputTask {
-        private final int index;
-        private final MediaCodec.BufferInfo bufferInfo;
-
-        OutputTask(int index, MediaCodec.BufferInfo bufferInfo) {
-            this.index = index;
-            this.bufferInfo = bufferInfo;
-        }
-    }
+    // Encode initial warmup blocks unconditionally so MediaCodec emits its
+    // codec config packet and initial frames (required by desktop recorder).
+    private static final int INITIAL_PASS_BLOCKS = 6; // ~128 ms
+    // Keep encoding trailing silence briefly to flush encoder overlap/tail cleanly.
+    private static final int SILENCE_HANGOVER_BLOCKS = 12; // ~256 ms
 
     private static final int SAMPLE_RATE = AudioConfig.SAMPLE_RATE;
     private static final int CHANNELS = AudioConfig.CHANNELS;
@@ -58,10 +47,19 @@ public final class AudioEncoder implements AsyncProcessor {
     private boolean recreatePts;
     private long previousPts;
 
-    // Capacity of 64 is in practice "infinite" (it is limited by the number of available MediaCodec buffers, typically 4).
-    // So many pending tasks would lead to an unacceptable delay anyway.
-    private final BlockingQueue<InputTask> inputTasks = new ArrayBlockingQueue<>(64);
-    private final BlockingQueue<OutputTask> outputTasks = new ArrayBlockingQueue<>(64);
+    // Pre-allocated ring queues avoid per-frame object allocation in MediaCodec callbacks
+    private final Object inputLock = new Object();
+    private final int[] inputIndices = new int[QUEUE_CAPACITY];
+    private int inputHead;
+    private int inputTail;
+    private int inputCount;
+
+    private final Object outputLock = new Object();
+    private final int[] outputIndices = new int[QUEUE_CAPACITY];
+    private final MediaCodec.BufferInfo[] outputInfos = new MediaCodec.BufferInfo[QUEUE_CAPACITY];
+    private int outputHead;
+    private int outputTail;
+    private int outputCount;
 
     private Thread thread;
     private HandlerThread mediaCodecThread;
@@ -77,6 +75,9 @@ public final class AudioEncoder implements AsyncProcessor {
         this.bitRate = options.getAudioBitRate();
         this.codecOptions = options.getAudioCodecOptions();
         this.encoderName = options.getAudioEncoder();
+        for (int i = 0; i < QUEUE_CAPACITY; ++i) {
+            outputInfos[i] = new MediaCodec.BufferInfo();
+        }
     }
 
     private static MediaFormat createFormat(String mimeType, int bitRate, List<CodecOption> codecOptions) {
@@ -98,35 +99,109 @@ public final class AudioEncoder implements AsyncProcessor {
         return format;
     }
 
+    private static boolean isBufferSilent(ByteBuffer buf, int offset, int size) {
+        int end = offset + size;
+        int pos = offset;
+        int alignedEnd = end - 7;
+        while (pos < alignedEnd) {
+            if (buf.getLong(pos) != 0L) {
+                return false;
+            }
+            pos += 8;
+        }
+        while (pos < end) {
+            if (buf.get(pos) != 0) {
+                return false;
+            }
+            ++pos;
+        }
+        return true;
+    }
+
     @TargetApi(AndroidVersions.API_24_ANDROID_7_0)
     private void inputThread(MediaCodec mediaCodec, AudioCapture capture) throws IOException, InterruptedException {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
+        } catch (IllegalArgumentException | SecurityException ignored) {
+            // ignore if disallowed
+        }
         final MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
 
+        int heldIndex = -1;
+        ByteBuffer heldBuffer = null;
+        int blocksSent = 0;
+        int consecutiveSilentBlocks = 0;
+
         while (!Thread.currentThread().isInterrupted()) {
-            InputTask task = inputTasks.take();
-            ByteBuffer buffer = mediaCodec.getInputBuffer(task.index);
-            int r = capture.read(buffer, bufferInfo);
+            if (heldIndex < 0) {
+                synchronized (inputLock) {
+                    while (inputCount == 0) {
+                        inputLock.wait();
+                    }
+                    heldIndex = inputIndices[inputHead];
+                    inputHead = (inputHead + 1) % QUEUE_CAPACITY;
+                    --inputCount;
+                    inputLock.notify();
+                }
+                heldBuffer = mediaCodec.getInputBuffer(heldIndex);
+            }
+
+            heldBuffer.clear();
+            int r = capture.read(heldBuffer, bufferInfo);
             if (r <= 0) {
                 throw new IOException("Could not read audio: " + r);
             }
 
-            mediaCodec.queueInputBuffer(task.index, bufferInfo.offset, bufferInfo.size, bufferInfo.presentationTimeUs, bufferInfo.flags);
+            if (isBufferSilent(heldBuffer, bufferInfo.offset, bufferInfo.size)) {
+                ++consecutiveSilentBlocks;
+                if (blocksSent >= INITIAL_PASS_BLOCKS && consecutiveSilentBlocks > SILENCE_HANGOVER_BLOCKS) {
+                    // Exact digital silence past hangover: reuse the held input
+                    // buffer on the next read without waking MediaCodec/C2.
+                    continue;
+                }
+            } else {
+                consecutiveSilentBlocks = 0;
+            }
+
+            mediaCodec.queueInputBuffer(heldIndex, bufferInfo.offset, bufferInfo.size, bufferInfo.presentationTimeUs, bufferInfo.flags);
+            heldIndex = -1;
+            heldBuffer = null;
+            if (blocksSent < INITIAL_PASS_BLOCKS) {
+                ++blocksSent;
+            }
         }
     }
 
     private void outputThread(MediaCodec mediaCodec) throws IOException, InterruptedException {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
+        } catch (IllegalArgumentException | SecurityException ignored) {
+            // ignore if disallowed
+        }
         streamer.writeAudioHeader();
+        final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
 
         while (!Thread.currentThread().isInterrupted()) {
-            OutputTask task = outputTasks.take();
-            ByteBuffer buffer = mediaCodec.getOutputBuffer(task.index);
+            int index;
+            synchronized (outputLock) {
+                while (outputCount == 0) {
+                    outputLock.wait();
+                }
+                index = outputIndices[outputHead];
+                MediaCodec.BufferInfo queuedInfo = outputInfos[outputHead];
+                info.set(queuedInfo.offset, queuedInfo.size, queuedInfo.presentationTimeUs, queuedInfo.flags);
+                outputHead = (outputHead + 1) % QUEUE_CAPACITY;
+                --outputCount;
+                outputLock.notify();
+            }
+            ByteBuffer buffer = mediaCodec.getOutputBuffer(index);
             try {
                 if (recreatePts) {
-                    fixTimestamp(task.bufferInfo);
+                    fixTimestamp(info);
                 }
-                streamer.writePacket(buffer, task.bufferInfo);
+                streamer.writePacket(buffer, info);
             } finally {
-                mediaCodec.releaseOutputBuffer(task.index, false);
+                mediaCodec.releaseOutputBuffer(index, false);
             }
         }
     }
@@ -351,7 +426,15 @@ public final class AudioEncoder implements AsyncProcessor {
         @Override
         public void onInputBufferAvailable(MediaCodec codec, int index) {
             try {
-                inputTasks.put(new InputTask(index));
+                synchronized (inputLock) {
+                    while (inputCount == QUEUE_CAPACITY) {
+                        inputLock.wait();
+                    }
+                    inputIndices[inputTail] = index;
+                    inputTail = (inputTail + 1) % QUEUE_CAPACITY;
+                    ++inputCount;
+                    inputLock.notify();
+                }
             } catch (InterruptedException e) {
                 end();
             }
@@ -360,7 +443,16 @@ public final class AudioEncoder implements AsyncProcessor {
         @Override
         public void onOutputBufferAvailable(MediaCodec codec, int index, MediaCodec.BufferInfo bufferInfo) {
             try {
-                outputTasks.put(new OutputTask(index, bufferInfo));
+                synchronized (outputLock) {
+                    while (outputCount == QUEUE_CAPACITY) {
+                        outputLock.wait();
+                    }
+                    outputIndices[outputTail] = index;
+                    outputInfos[outputTail].set(bufferInfo.offset, bufferInfo.size, bufferInfo.presentationTimeUs, bufferInfo.flags);
+                    outputTail = (outputTail + 1) % QUEUE_CAPACITY;
+                    ++outputCount;
+                    outputLock.notify();
+                }
             } catch (InterruptedException e) {
                 end();
             }
