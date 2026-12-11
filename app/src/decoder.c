@@ -282,6 +282,14 @@ sc_decoder_queue_clear(struct sc_decoder_queue *queue) {
     }
 }
 
+static void
+sc_decoder_pool_clear(struct sc_decoder_pkt_pool *pool) {
+    while (!sc_vecdeque_is_empty(pool)) {
+        AVPacket *p = sc_vecdeque_pop(pool);
+        av_packet_free(&p);
+    }
+}
+
 static bool
 sc_decoder_decode(struct sc_decoder *decoder) {
     for (;;) {
@@ -300,7 +308,16 @@ sc_decoder_decode(struct sc_decoder *decoder) {
         enum sc_sink_result result;
         if (dp.type == SC_DECODER_PACKET_TYPE_AV_PACKET) {
             result = sc_decoder_process_packet(decoder, dp.packet);
-            av_packet_free(&dp.packet);
+            av_packet_unref(dp.packet);
+            sc_mutex_lock(&decoder->mutex);
+            if (sc_vecdeque_size(&decoder->free_packets) < 64) {
+                if (!sc_vecdeque_push(&decoder->free_packets, dp.packet)) {
+                    av_packet_free(&dp.packet);
+                }
+            } else {
+                av_packet_free(&dp.packet);
+            }
+            sc_mutex_unlock(&decoder->mutex);
         } else {
             assert(dp.type == SC_DECODER_PACKET_TYPE_SESSION);
             decoder->session = dp.session;
@@ -344,6 +361,7 @@ run_decoder(void *data) {
     decoder->stopped = true;
     // Discard pending packets
     sc_decoder_queue_clear(&decoder->queue);
+    sc_decoder_pool_clear(&decoder->free_packets);
 
     decoder->ended = true;
     sc_cond_signal(&decoder->cond);
@@ -394,18 +412,30 @@ sc_decoder_push(struct sc_decoder *decoder, const AVPacket *packet) {
         return SC_SINK_STOPPED;
     }
 
-    AVPacket *p = sc_decoder_packet_ref(packet);
-    if (!p) {
-        sc_mutex_unlock(&decoder->mutex);
-        return SC_SINK_KO;
+    AVPacket *p = NULL;
+    if (!sc_vecdeque_is_empty(&decoder->free_packets)) {
+        p = sc_vecdeque_pop(&decoder->free_packets);
+        if (av_packet_ref(p, packet)) {
+            LOG_OOM();
+            av_packet_free(&p);
+            sc_mutex_unlock(&decoder->mutex);
+            return SC_SINK_KO;
+        }
+    } else {
+        p = sc_decoder_packet_ref(packet);
+        if (!p) {
+            sc_mutex_unlock(&decoder->mutex);
+            return SC_SINK_KO;
+        }
     }
 
     struct sc_decoder_packet *dp =
         sc_vecdeque_push_uninitialized(&decoder->queue);
     if (!dp) {
         LOG_OOM();
-        sc_mutex_unlock(&decoder->mutex);
+        av_packet_unref(p);
         av_packet_free(&p);
+        sc_mutex_unlock(&decoder->mutex);
         return SC_SINK_KO;
     }
 
@@ -496,6 +526,7 @@ sc_decoder_init(struct sc_decoder *decoder, const char *name,
     decoder->copy_opaque = copy_opaque;
 
     sc_vecdeque_init(&decoder->queue);
+    sc_vecdeque_init(&decoder->free_packets);
     decoder->stopped = false;
     decoder->ended = false;
 
@@ -546,6 +577,8 @@ sc_decoder_join(struct sc_decoder *decoder) {
 
 void
 sc_decoder_destroy(struct sc_decoder *decoder) {
+    sc_decoder_pool_clear(&decoder->free_packets);
+    sc_vecdeque_destroy(&decoder->free_packets);
     sc_vecdeque_destroy(&decoder->queue);
     sc_cond_destroy(&decoder->cond);
     sc_mutex_destroy(&decoder->mutex);

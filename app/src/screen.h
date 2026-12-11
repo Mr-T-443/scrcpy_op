@@ -88,6 +88,8 @@ struct sc_screen {
     enum sc_orientation orientation;
     // rectangle of the content (excluding black borders)
     struct SDL_FRect rect;
+    bool full_viewport;
+    float pixel_density;
     bool window_shown;
 
     // only accessed from the thread calling sc_frame_sink_ops functions

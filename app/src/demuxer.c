@@ -2,6 +2,8 @@
 
 #include <assert.h>
 #include <inttypes.h>
+#include <stdlib.h>
+#include <string.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/channel_layout.h>
 
@@ -15,6 +17,40 @@
 #define SC_PACKET_FLAG_KEY_FRAME (UINT64_C(1) << 61)
 
 #define SC_PACKET_PTS_MASK (SC_PACKET_FLAG_KEY_FRAME - 1)
+
+static bool
+sc_demuxer_read_exact(struct sc_demuxer *demuxer, void *dst, size_t len) {
+    uint8_t *out = dst;
+    while (len > 0) {
+        size_t avail = demuxer->recv_end - demuxer->recv_pos;
+        if (avail > 0) {
+            size_t take = avail < len ? avail : len;
+            memcpy(out, demuxer->recv_buf + demuxer->recv_pos, take);
+            demuxer->recv_pos += take;
+            out += take;
+            len -= take;
+            if (len == 0) {
+                return true;
+            }
+        }
+
+        demuxer->recv_pos = 0;
+        demuxer->recv_end = 0;
+
+        if (!demuxer->recv_buf || len >= SC_DEMUXER_RECV_BUF_SIZE / 2) {
+            ssize_t r = net_recv_all(demuxer->socket, out, len);
+            return r > 0 && (size_t) r == len;
+        }
+
+        ssize_t r = net_recv(demuxer->socket, demuxer->recv_buf,
+                             SC_DEMUXER_RECV_BUF_SIZE);
+        if (r <= 0) {
+            return false;
+        }
+        demuxer->recv_end = (size_t) r;
+    }
+    return true;
+}
 
 static enum AVCodecID
 sc_demuxer_to_avcodec_id(uint32_t codec_id) {
@@ -55,8 +91,7 @@ sc_demuxer_to_avcodec_id(uint32_t codec_id) {
 static bool
 sc_demuxer_recv_codec_id(struct sc_demuxer *demuxer, uint32_t *codec_id) {
     uint8_t data[4];
-    ssize_t r = net_recv_all(demuxer->socket, data, 4);
-    if (r < 4) {
+    if (!sc_demuxer_read_exact(demuxer, data, 4)) {
         return false;
     }
 
@@ -113,9 +148,7 @@ sc_demuxer_recv_header(struct sc_demuxer *demuxer,
     // <---------------------------------> <---------------- . . .
     //            packet size                       raw packet
     //
-    ssize_t r = net_recv_all(demuxer->socket, buf, SC_PACKET_HEADER_SIZE);
-    assert(r <= SC_PACKET_HEADER_SIZE);
-    return r == SC_PACKET_HEADER_SIZE;
+    return sc_demuxer_read_exact(demuxer, buf, SC_PACKET_HEADER_SIZE);
 }
 
 static bool
@@ -148,8 +181,7 @@ sc_demuxer_recv_packet(struct sc_demuxer *demuxer, const uint8_t *header,
         return false;
     }
 
-    ssize_t r = net_recv_all(demuxer->socket, packet->data, len);
-    if (r < 0 || ((uint32_t) r) < len) {
+    if (!sc_demuxer_read_exact(demuxer, packet->data, len)) {
         av_packet_unref(packet);
         return false;
     }
@@ -188,6 +220,10 @@ run_demuxer(void *data) {
 
     // Flag to report end-of-stream (i.e. device disconnected)
     enum sc_demuxer_status status = SC_DEMUXER_STATUS_ERROR;
+
+    demuxer->recv_buf = malloc(SC_DEMUXER_RECV_BUF_SIZE);
+    demuxer->recv_pos = 0;
+    demuxer->recv_end = 0;
 
     uint32_t raw_codec_id;
     bool ok = sc_demuxer_recv_codec_id(demuxer, &raw_codec_id);
@@ -343,6 +379,8 @@ finally_close_sinks:
 finally_free_params:
     avcodec_parameters_free(&params);
 end:
+    free(demuxer->recv_buf);
+    demuxer->recv_buf = NULL;
     demuxer->cbs->on_ended(demuxer, status, demuxer->cbs_userdata);
 
     return 0;
@@ -357,6 +395,10 @@ sc_demuxer_init(struct sc_demuxer *demuxer, const char *name, sc_socket socket,
     demuxer->name = name; // statically allocated
     demuxer->socket = socket;
     sc_packet_source_init(&demuxer->packet_source);
+
+    demuxer->recv_buf = NULL;
+    demuxer->recv_pos = 0;
+    demuxer->recv_end = 0;
 
     demuxer->set_recv_date = set_recv_date;
 

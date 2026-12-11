@@ -705,6 +705,10 @@ sc_server_connect_to(struct sc_server *server, struct sc_server_info *info) {
         }
     }
 
+    if (video_socket != SC_SOCKET_NONE) {
+        net_set_recv_buf_size(video_socket, 512 * 1024);
+    }
+
     if (control_socket != SC_SOCKET_NONE) {
         // Disable Nagle's algorithm for the control socket
         // (it only impacts the sending side, so it is useless to set it

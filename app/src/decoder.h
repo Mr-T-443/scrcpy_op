@@ -26,6 +26,7 @@ struct sc_decoder_packet {
 };
 
 struct sc_decoder_queue SC_VECDEQUE(struct sc_decoder_packet);
+struct sc_decoder_pkt_pool SC_VECDEQUE(AVPacket *);
 
 struct sc_decoder {
     struct sc_packet_sink packet_sink; // packet sink trait
@@ -44,6 +45,7 @@ struct sc_decoder {
     // set by the decoder thread when it no longer uses the resources
     bool ended;
     struct sc_decoder_queue queue;
+    struct sc_decoder_pkt_pool free_packets;
 
     AVCodecContext *ctx;
     // copy of the stream parameters, to reopen the decoder in software if the

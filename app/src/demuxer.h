@@ -9,6 +9,8 @@
 #include "util/net.h"
 #include "util/thread.h"
 
+#define SC_DEMUXER_RECV_BUF_SIZE (64 * 1024)
+
 struct sc_demuxer {
     struct sc_packet_source packet_source; // packet source trait
 
@@ -17,6 +19,10 @@ struct sc_demuxer {
 
     sc_socket socket;
     sc_thread thread;
+
+    uint8_t *recv_buf;
+    size_t recv_pos;
+    size_t recv_end;
 
     const struct sc_demuxer_callbacks *cbs;
     void *cbs_userdata;

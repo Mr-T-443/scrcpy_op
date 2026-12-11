@@ -245,11 +245,25 @@ compute_content_rect(struct sc_size window_size, struct sc_size content_size,
 }
 
 static void
+sc_screen_update_pixel_density(struct sc_screen *screen) {
+    float scale = SDL_GetWindowPixelDensity(screen->window);
+    if (scale == 0) {
+        LOGE("Cannot get scale value: %s", SDL_GetError());
+        scale = 1.f;
+    }
+    screen->pixel_density = scale;
+}
+
+static void
 sc_screen_update_content_rect(struct sc_screen *screen) {
     struct sc_size window_size = sc_sdl_get_window_size(screen->window);
     compute_content_rect(window_size, screen->content_size,
                          screen->is_icon_active, screen->render_fit,
                          &screen->rect);
+    screen->full_viewport = !screen->is_icon_active
+        && screen->rect.x <= 0.f && screen->rect.y <= 0.f
+        && screen->rect.w >= (float) window_size.width
+        && screen->rect.h >= (float) window_size.height;
 }
 
 // render the texture to the renderer
@@ -265,24 +279,23 @@ sc_screen_render(struct sc_screen *screen, bool update_content_rect) {
     }
 
     SDL_Renderer *renderer = screen->renderer;
-    struct sc_screen_bg_color bg = screen->bg;
-    SDL_SetRenderDrawColor(renderer, bg.r, bg.g, bg.b, 0);
-    sc_sdl_render_clear(renderer);
-
     SDL_Texture *texture = screen->is_icon_active
                          ? screen->icon_tex
                          : sc_texture_get(&screen->tex);
     if (!texture) {
+        struct sc_screen_bg_color bg = screen->bg;
+        SDL_SetRenderDrawColor(renderer, bg.r, bg.g, bg.b, 0);
+        sc_sdl_render_clear(renderer);
         goto end;
     }
 
-    float scale = SDL_GetWindowPixelDensity(screen->window);
-    if (scale == 0) {
-        // Just in case, but in practice the function can only fail when window
-        // is invalid
-        LOGE("Cannot get scale value: %s", SDL_GetError());
-        scale = 1;
+    if (!screen->full_viewport || screen->is_icon_active) {
+        struct sc_screen_bg_color bg = screen->bg;
+        SDL_SetRenderDrawColor(renderer, bg.r, bg.g, bg.b, 0);
+        sc_sdl_render_clear(renderer);
     }
+
+    float scale = screen->pixel_density;
 
     SDL_FRect geometry = {
         .x = screen->rect.x * scale,
@@ -366,6 +379,7 @@ sc_screen_on_resize(struct sc_screen *screen, const SDL_WindowEvent *event) {
     }
 
     if (event->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+        sc_screen_update_pixel_density(screen);
         sc_screen_render(screen, true);
     } else {
         assert(event->type == SDL_EVENT_WINDOW_RESIZED);
@@ -521,6 +535,8 @@ sc_screen_init(struct sc_screen *screen,
 
     screen->resize_pending = false;
     screen->window_shown = false;
+    screen->full_viewport = false;
+    screen->pixel_density = 1.f;
     screen->paused = false;
     screen->resume_frame = NULL;
     screen->orientation = SC_ORIENTATION_0;
@@ -618,6 +634,19 @@ sc_screen_init(struct sc_screen *screen,
         LOGE("Could not create renderer: %s", SDL_GetError());
         goto error_destroy_window;
     }
+
+    // Disable blocking VSync by default so SDL_RenderPresent() does not stall
+    // the event/render loop waiting on monitor refresh (set SCRCPY_VSYNC=1 to
+    // restore VSync).
+    const char *vsync_env = getenv("SCRCPY_VSYNC");
+    int vsync = (vsync_env && vsync_env[0] == '1')
+              ? 1 : SDL_RENDERER_VSYNC_DISABLED;
+    if (!SDL_SetRenderVSync(screen->renderer, vsync)) {
+        LOGD("Could not configure renderer VSync (%d): %s",
+             vsync, SDL_GetError());
+    }
+
+    sc_screen_update_pixel_density(screen);
 
 #ifdef SC_DISPLAY_FORCE_OPENGL_CORE_PROFILE
     screen->gl_context = NULL;
@@ -807,6 +836,7 @@ sc_screen_show_initial_window(struct sc_screen *screen) {
 
     screen->window_shown = true;
     sc_sdl_show_window(screen->window);
+    sc_screen_update_pixel_density(screen);
     sc_screen_update_content_rect(screen);
 }
 
@@ -1206,6 +1236,10 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
             sc_screen_on_resize(screen, &event->window);
             return;
 #endif
+        case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+            sc_screen_update_pixel_density(screen);
+            return;
         case SDL_EVENT_WINDOW_RESTORED:
             if (screen->video && is_windowed(screen)) {
                 apply_pending_resize(screen);

@@ -87,6 +87,10 @@ net_close(sc_socket socket);
 bool
 net_set_tcp_nodelay(sc_socket socket, bool tcp_nodelay);
 
+// Hint kernel receive buffer size (best-effort)
+bool
+net_set_recv_buf_size(sc_socket socket, int size);
+
 /**
  * Parse `ip` "xxx.xxx.xxx.xxx" to an IPv4 host representation
  */

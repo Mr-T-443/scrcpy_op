@@ -31,16 +31,25 @@ sc_interop_vaapi_destroy_images(struct sc_egl *egl,
 }
 
 static void
-sc_interop_vaapi_unmap_frame(struct sc_interop_vaapi *vaapi) {
-    sc_interop_vaapi_destroy_images(&vaapi->egl, vaapi->images);
-    av_frame_free(&vaapi->drm_frame);
+sc_interop_vaapi_clear_cache(struct sc_interop_vaapi *vaapi) {
+    for (size_t i = 0; i < SC_VAAPI_EGL_CACHE_SIZE; ++i) {
+        if (vaapi->cache[i].valid) {
+            sc_interop_vaapi_destroy_images(&vaapi->egl,
+                                            vaapi->cache[i].images);
+            vaapi->cache[i].valid = false;
+            vaapi->cache[i].surface_id = 0;
+            vaapi->cache[i].last_used = 0;
+        }
+    }
+    vaapi->cached_frames_ctx = NULL;
+    vaapi->active_surface_id = 0;
 }
 
 static void
 sc_interop_vaapi_reset(struct sc_interop *interop) {
     struct sc_interop_vaapi *vaapi = DOWNCAST(interop);
     if (interop->texture) {
-        sc_interop_vaapi_unmap_frame(vaapi);
+        sc_interop_vaapi_clear_cache(vaapi);
         SDL_DestroyTexture(interop->texture);
         interop->texture = NULL;
     }
@@ -49,8 +58,9 @@ sc_interop_vaapi_reset(struct sc_interop *interop) {
 static void
 sc_interop_vaapi_destroy(struct sc_interop *interop) {
     struct sc_interop_vaapi *vaapi = DOWNCAST(interop);
+    sc_interop_vaapi_clear_cache(vaapi);
+    av_frame_free(&vaapi->map_frame);
     if (interop->texture) {
-        sc_interop_vaapi_unmap_frame(vaapi);
         SDL_DestroyTexture(interop->texture);
     }
     SDL_ResetHint("SDL_RENDER_OPENGL_NV12_RG_SHADER");
@@ -161,6 +171,36 @@ sc_interop_vaapi_create_texture(struct sc_interop_vaapi *vaapi,
     return true;
 }
 
+static struct sc_vaapi_egl_cache_entry *
+sc_interop_vaapi_cache_lookup(struct sc_interop_vaapi *vaapi,
+                              uintptr_t surface_id) {
+    for (size_t i = 0; i < SC_VAAPI_EGL_CACHE_SIZE; ++i) {
+        if (vaapi->cache[i].valid && vaapi->cache[i].surface_id == surface_id) {
+            return &vaapi->cache[i];
+        }
+    }
+    return NULL;
+}
+
+static struct sc_vaapi_egl_cache_entry *
+sc_interop_vaapi_cache_alloc_slot(struct sc_interop_vaapi *vaapi) {
+    size_t victim = 0;
+    uint64_t oldest_seq = UINT64_MAX;
+    for (size_t i = 0; i < SC_VAAPI_EGL_CACHE_SIZE; ++i) {
+        if (!vaapi->cache[i].valid) {
+            return &vaapi->cache[i];
+        }
+        if (vaapi->cache[i].surface_id != vaapi->active_surface_id
+                && vaapi->cache[i].last_used < oldest_seq) {
+            oldest_seq = vaapi->cache[i].last_used;
+            victim = i;
+        }
+    }
+    sc_interop_vaapi_destroy_images(&vaapi->egl, vaapi->cache[victim].images);
+    vaapi->cache[victim].valid = false;
+    return &vaapi->cache[victim];
+}
+
 static bool
 sc_interop_vaapi_import(struct sc_interop *interop, const AVFrame *frame) {
     struct sc_interop_vaapi *vaapi = DOWNCAST(interop);
@@ -182,7 +222,7 @@ sc_interop_vaapi_import(struct sc_interop *interop, const AVFrame *frame) {
     if (!interop->texture
             || interop->frame_size.width != size.width
             || interop->frame_size.height != size.height) {
-        // Incompatible texture, recreate it
+        // Incompatible texture, recreate it (also clears EGLImage cache)
         sc_interop_vaapi_reset(interop);
 
         SDL_Colorspace colorspace =
@@ -194,46 +234,68 @@ sc_interop_vaapi_import(struct sc_interop *interop, const AVFrame *frame) {
         }
     }
 
-    AVFrame *drm_frame = av_frame_alloc();
-    if (!drm_frame) {
-        LOG_OOM();
-        return false;
-    }
-    drm_frame->format = AV_PIX_FMT_DRM_PRIME;
-    int ret = av_hwframe_map(drm_frame, frame,
-                             AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT);
-    if (ret < 0) {
-        LOGE("VA-API: could not export the decoded frame as DMA-BUF: %s",
-             av_err2str(ret));
-        av_frame_free(&drm_frame);
-        return false;
-    }
-
-    const AVDRMFrameDescriptor *desc =
-        (const AVDRMFrameDescriptor *) drm_frame->data[0];
-    assert(desc);
-    if (!sc_interop_vaapi_check_nv12_layout(desc)) {
-        uint32_t format = desc->nb_layers ? desc->layers[0].format : 0;
-        LOGE("VA-API: unsupported DRM PRIME layout (layers=%d, format=%#08x)",
-             desc->nb_layers, format);
-        av_frame_free(&drm_frame);
-        return false;
+    if (vaapi->cached_frames_ctx != frames) {
+        sc_interop_vaapi_clear_cache(vaapi);
+        vaapi->cached_frames_ctx = frames;
     }
 
     struct sc_egl *egl = &vaapi->egl;
+    uintptr_t surface_id = (uintptr_t) frame->data[3];
+    struct sc_vaapi_egl_cache_entry *entry =
+        surface_id ? sc_interop_vaapi_cache_lookup(vaapi, surface_id) : NULL;
 
+    bool cache_hit = entry != NULL;
     EGLImageKHR images[2];
-    images[0] = sc_interop_vaapi_import_plane(egl, desc, 0,
-                                              frame->width, frame->height);
-    images[1] = sc_interop_vaapi_import_plane(egl, desc, 1,
-                                              (frame->width + 1) / 2,
-                                              (frame->height + 1) / 2);
-    if (images[0] == EGL_NO_IMAGE_KHR || images[1] == EGL_NO_IMAGE_KHR) {
-        LOGE("VA-API: could not import DMA-BUF as EGLImage (EGL error %#x)",
-             vaapi->egl.GetError());
-        sc_interop_vaapi_destroy_images(egl, images);
-        av_frame_free(&drm_frame);
-        return false;
+
+    if (cache_hit) {
+        images[0] = entry->images[0];
+        images[1] = entry->images[1];
+    } else {
+        if (!vaapi->map_frame) {
+            vaapi->map_frame = av_frame_alloc();
+            if (!vaapi->map_frame) {
+                LOG_OOM();
+                return false;
+            }
+        }
+
+        AVFrame *drm_frame = vaapi->map_frame;
+        drm_frame->format = AV_PIX_FMT_DRM_PRIME;
+        int ret = av_hwframe_map(drm_frame, frame,
+                                 AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT);
+        if (ret < 0) {
+            LOGE("VA-API: could not export the decoded frame as DMA-BUF: %s",
+                 av_err2str(ret));
+            av_frame_unref(drm_frame);
+            return false;
+        }
+
+        const AVDRMFrameDescriptor *desc =
+            (const AVDRMFrameDescriptor *) drm_frame->data[0];
+        assert(desc);
+        if (!sc_interop_vaapi_check_nv12_layout(desc)) {
+            uint32_t format = desc->nb_layers ? desc->layers[0].format : 0;
+            LOGE("VA-API: unsupported DRM PRIME layout (layers=%d, format=%#08x)",
+                 desc->nb_layers, format);
+            av_frame_unref(drm_frame);
+            return false;
+        }
+
+        images[0] = sc_interop_vaapi_import_plane(egl, desc, 0,
+                                                  frame->width, frame->height);
+        images[1] = sc_interop_vaapi_import_plane(egl, desc, 1,
+                                                  (frame->width + 1) / 2,
+                                                  (frame->height + 1) / 2);
+        // EGLImage takes a kernel GEM reference on import, so we can release
+        // the DMA-BUF FDs and FFmpeg VA surface reference immediately.
+        av_frame_unref(drm_frame);
+
+        if (images[0] == EGL_NO_IMAGE_KHR || images[1] == EGL_NO_IMAGE_KHR) {
+            LOGE("VA-API: could not import DMA-BUF as EGLImage (EGL error %#x)",
+                 vaapi->egl.GetError());
+            sc_interop_vaapi_destroy_images(egl, images);
+            return false;
+        }
     }
 
     // Invalidate SDL OpenGL cache before touching the textures behind its back
@@ -243,7 +305,13 @@ sc_interop_vaapi_import(struct sc_interop *interop, const AVFrame *frame) {
     }
 
     struct sc_opengl *gl = vaapi->gl;
-    while (gl->GetError()); // Clear any errors left
+    bool check_gl_error = !cache_hit;
+#ifndef NDEBUG
+    check_gl_error = true;
+#endif
+    if (check_gl_error) {
+        while (gl->GetError()); // Clear any errors left
+    }
 
     for (unsigned i = 0; i < 2; ++i) {
         gl->BindTexture(GL_TEXTURE_2D, vaapi->texture_ids[i]);
@@ -251,20 +319,29 @@ sc_interop_vaapi_import(struct sc_interop *interop, const AVFrame *frame) {
     }
     gl->BindTexture(GL_TEXTURE_2D, 0);
 
-    GLenum gl_error = gl->GetError();
+    GLenum gl_error = check_gl_error ? gl->GetError() : GL_NO_ERROR;
     if (gl_error) {
         LOGE("VA-API: could not attach EGLImages to the SDL texture "
              "(GL error %#x)", gl_error);
-        sc_interop_vaapi_destroy_images(egl, images);
-        av_frame_free(&drm_frame);
+        if (cache_hit) {
+            // Invalidate stale cached entry and let caller handle error
+            sc_interop_vaapi_destroy_images(egl, entry->images);
+            entry->valid = false;
+        } else {
+            sc_interop_vaapi_destroy_images(egl, images);
+        }
         return false;
     }
 
-    // Release the previous frame only once the new one is attached
-    sc_interop_vaapi_unmap_frame(vaapi);
-    vaapi->images[0] = images[0];
-    vaapi->images[1] = images[1];
-    vaapi->drm_frame = drm_frame;
+    if (!cache_hit) {
+        entry = sc_interop_vaapi_cache_alloc_slot(vaapi);
+        entry->surface_id = surface_id;
+        entry->images[0] = images[0];
+        entry->images[1] = images[1];
+        entry->valid = true;
+    }
+    entry->last_used = ++vaapi->use_seq;
+    vaapi->active_surface_id = surface_id;
 
     return true;
 }
@@ -348,9 +425,17 @@ sc_interop_vaapi_new(SDL_Renderer *renderer, struct sc_opengl *gl,
 
     vaapi->renderer = renderer;
     vaapi->gl = gl;
-    vaapi->images[0] = EGL_NO_IMAGE_KHR;
-    vaapi->images[1] = EGL_NO_IMAGE_KHR;
-    vaapi->drm_frame = NULL;
+    vaapi->map_frame = NULL;
+    vaapi->cached_frames_ctx = NULL;
+    vaapi->use_seq = 0;
+    vaapi->active_surface_id = 0;
+    for (size_t i = 0; i < SC_VAAPI_EGL_CACHE_SIZE; ++i) {
+        vaapi->cache[i].surface_id = 0;
+        vaapi->cache[i].images[0] = EGL_NO_IMAGE_KHR;
+        vaapi->cache[i].images[1] = EGL_NO_IMAGE_KHR;
+        vaapi->cache[i].last_used = 0;
+        vaapi->cache[i].valid = false;
+    }
 
     return vaapi;
 }
