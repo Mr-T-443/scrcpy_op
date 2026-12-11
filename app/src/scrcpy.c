@@ -118,43 +118,51 @@ sdl_configure_ctrl_c_windows(void) {
 #endif // _WIN32
 
 static enum scrcpy_exit_code
-event_loop(struct scrcpy *s, bool has_screen) {
+event_loop(struct scrcpy *s, bool has_screen, bool has_audio_player) {
     SDL_Event event;
     while (SDL_WaitEvent(&event)) {
-        switch (event.type) {
-            case SC_EVENT_DEVICE_DISCONNECTED:
-                LOGW("Device disconnected");
-                if (has_screen) {
-                    sc_screen_handle_event(&s->screen, &event);
-                }
-                return SCRCPY_EXIT_DISCONNECTED;
-            case SC_EVENT_DEMUXER_ERROR:
-                LOGE("Demuxer error");
-                return SCRCPY_EXIT_FAILURE;
-            case SC_EVENT_CONTROLLER_ERROR:
-                LOGE("Controller error");
-                return SCRCPY_EXIT_FAILURE;
-            case SC_EVENT_DECODER_ERROR:
-                LOGE("Decoder error");
-                return SCRCPY_EXIT_FAILURE;
-            case SC_EVENT_RECORDER_ERROR:
-                LOGE("Recorder error");
-                return SCRCPY_EXIT_FAILURE;
-            case SC_EVENT_AOA_OPEN_ERROR:
-                LOGE("AOA open error");
-                return SCRCPY_EXIT_FAILURE;
-            case SC_EVENT_TIME_LIMIT_REACHED:
-                LOGI("Time limit reached");
-                return SCRCPY_EXIT_SUCCESS;
-            case SDL_EVENT_QUIT:
-                LOGD("User requested to quit");
-                return SCRCPY_EXIT_SUCCESS;
-            default:
-                if (has_screen) {
-                    sc_screen_handle_event(&s->screen, &event);
-                }
-                break;
-        }
+        do {
+            switch (event.type) {
+                case SC_EVENT_DEVICE_DISCONNECTED:
+                    LOGW("Device disconnected");
+                    if (has_screen) {
+                        sc_screen_handle_event(&s->screen, &event);
+                    }
+                    return SCRCPY_EXIT_DISCONNECTED;
+                case SC_EVENT_DEMUXER_ERROR:
+                    LOGE("Demuxer error");
+                    return SCRCPY_EXIT_FAILURE;
+                case SC_EVENT_CONTROLLER_ERROR:
+                    LOGE("Controller error");
+                    return SCRCPY_EXIT_FAILURE;
+                case SC_EVENT_DECODER_ERROR:
+                    LOGE("Decoder error");
+                    return SCRCPY_EXIT_FAILURE;
+                case SC_EVENT_RECORDER_ERROR:
+                    LOGE("Recorder error");
+                    return SCRCPY_EXIT_FAILURE;
+                case SC_EVENT_AOA_OPEN_ERROR:
+                    LOGE("AOA open error");
+                    return SCRCPY_EXIT_FAILURE;
+                case SC_EVENT_TIME_LIMIT_REACHED:
+                    LOGI("Time limit reached");
+                    return SCRCPY_EXIT_SUCCESS;
+                case SC_EVENT_AUDIO_IDLE:
+                    if (has_audio_player) {
+                        sc_audio_player_handle_idle(&s->audio_player);
+                    }
+                    break;
+                case SDL_EVENT_QUIT:
+                    LOGD("User requested to quit");
+                    return SCRCPY_EXIT_SUCCESS;
+                default:
+                    if (has_screen) {
+                        sc_screen_handle_event(&s->screen, &event);
+                    }
+                    break;
+            }
+        } while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_FIRST,
+                                SDL_EVENT_LAST) > 0);
     }
     return SCRCPY_EXIT_FAILURE;
 }
@@ -417,6 +425,7 @@ scrcpy(struct scrcpy_options *options) {
     bool controller_initialized = false;
     bool controller_started = false;
     bool screen_initialized = false;
+    bool audio_player_initialized = false;
     bool timeout_initialized = false;
     bool timeout_started = false;
     bool disconnected = false;
@@ -925,8 +934,11 @@ aoa_complete:
     }
 
     if (options->audio_playback) {
-        sc_audio_player_init(&s->audio_player, options->audio_buffer,
-                             options->audio_output_buffer);
+        if (!sc_audio_player_init(&s->audio_player, options->audio_buffer,
+                                  options->audio_output_buffer)) {
+            goto end;
+        }
+        audio_player_initialized = true;
         sc_frame_source_add_sink(&s->audio_decoder.frame_source,
                                  &s->audio_player.frame_sink);
     }
@@ -1036,7 +1048,7 @@ aoa_complete:
         }
     }
 
-    ret = event_loop(s, options->window);
+    ret = event_loop(s, options->window, audio_player_initialized);
 
     // Reject all new runnables, and execute the pending ones now
     // (they could access memory that will be cleaned up below)
@@ -1172,6 +1184,10 @@ end:
 
     if (audio_decoder_initialized) {
         sc_decoder_destroy(&s->audio_decoder);
+    }
+
+    if (audio_player_initialized) {
+        sc_audio_player_destroy(&s->audio_player);
     }
 
     // Destroy the screen only after the video demuxer is guaranteed to be

@@ -51,6 +51,8 @@ struct sc_audio_regulator {
 
     // Non-zero compensation applied (only used by the receiver thread)
     bool compensation_active;
+    // True once swr_convert() has been used with compensation and holds filter state
+    bool swr_used;
 
     // Set to true the first time a sample is received
     atomic_bool received;
@@ -72,8 +74,11 @@ sc_audio_regulator_destroy(struct sc_audio_regulator *ar);
 bool
 sc_audio_regulator_push(struct sc_audio_regulator *ar, const AVFrame *frame);
 
-void
+uint32_t
 sc_audio_regulator_pull(struct sc_audio_regulator *ar, uint8_t *out,
                         uint32_t samples);
+
+void
+sc_audio_regulator_reset(struct sc_audio_regulator *ar);
 
 #endif

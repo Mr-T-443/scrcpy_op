@@ -60,7 +60,7 @@
 #define TO_BYTES(SAMPLES) sc_audiobuf_to_bytes(&ar->buf, (SAMPLES))
 #define TO_SAMPLES(BYTES) sc_audiobuf_to_samples(&ar->buf, (BYTES))
 
-void
+uint32_t
 sc_audio_regulator_pull(struct sc_audio_regulator *ar, uint8_t *out,
                         uint32_t out_samples) {
 #ifdef SC_AUDIO_REGULATOR_DEBUG
@@ -86,7 +86,7 @@ sc_audio_regulator_pull(struct sc_audio_regulator *ar, uint8_t *out,
             // arbitrary margin value).
             memset(out, 0, out_samples * ar->sample_size);
             sc_mutex_unlock(&ar->mutex);
-            return;
+            return 0;
         }
     }
 
@@ -117,6 +117,39 @@ sc_audio_regulator_pull(struct sc_audio_regulator *ar, uint8_t *out,
     }
 
     atomic_store_explicit(&ar->played, true, memory_order_relaxed);
+    return read;
+}
+
+static void
+sc_audio_regulator_reset_swr(struct sc_audio_regulator *ar) {
+    if (!ar->swr_used) {
+        return;
+    }
+    swr_close(ar->swr_ctx);
+    if (swr_init(ar->swr_ctx) >= 0) {
+        ar->swr_used = false;
+    }
+}
+
+void
+sc_audio_regulator_reset(struct sc_audio_regulator *ar) {
+    sc_mutex_lock(&ar->mutex);
+    uint32_t pending = sc_audiobuf_can_read(&ar->buf);
+    if (pending) {
+        sc_audiobuf_read(&ar->buf, NULL, pending);
+    }
+    sc_mutex_unlock(&ar->mutex);
+
+    sc_average_init(&ar->avg_buffering, 128);
+    ar->avg_buffering.avg = ar->target_buffering;
+    ar->samples_since_resync = 0;
+    ar->underflow_report = 0;
+    ar->compensation_active = false;
+    ar->next_expected_pts = 0;
+    atomic_store_explicit(&ar->played, false, memory_order_relaxed);
+    atomic_store_explicit(&ar->received, false, memory_order_relaxed);
+    atomic_store_explicit(&ar->underflow, 0, memory_order_relaxed);
+    sc_audio_regulator_reset_swr(ar);
 }
 
 static uint8_t *
@@ -160,10 +193,13 @@ sc_audio_regulator_push(struct sc_audio_regulator *ar, const AVFrame *frame) {
 
         // Reset state
         ar->avg_buffering.avg = ar->target_buffering;
-        int ret = swr_set_compensation(swr_ctx, 0, 0);
-        (void) ret;
-        assert(!ret); // disabling compensation should never fail
-        ar->compensation_active = false;
+        if (ar->compensation_active) {
+            int ret = swr_set_compensation(swr_ctx, 0, 0);
+            (void) ret;
+            assert(!ret); // disabling compensation should never fail
+            ar->compensation_active = false;
+        }
+        sc_audio_regulator_reset_swr(ar);
         ar->samples_since_resync = 0;
         atomic_store_explicit(&ar->underflow, 0, memory_order_relaxed);
     }
@@ -172,26 +208,100 @@ sc_audio_regulator_push(struct sc_audio_regulator *ar, const AVFrame *frame) {
                             / ar->sample_rate;
     ar->next_expected_pts = pts + packet_duration;
 
-    int64_t swr_delay = swr_get_delay(swr_ctx, ar->sample_rate);
-    // No need to av_rescale_rnd(), input and output sample rates are the same.
-    // Add more space (256) for clock compensation.
-    int dst_nb_samples = swr_delay + frame->nb_samples + 256;
+    const uint8_t *out_data = NULL;
+    uint32_t samples = 0;
 
-    uint8_t *swr_buf = sc_audio_regulator_get_swr_buf(ar, dst_nb_samples);
-    if (!swr_buf) {
-        return false;
+    // Fast path when clock compensation is inactive: bypass libswresample
+    // (once swr_set_compensation() is called, FFmpeg keeps its polyphase sinc
+    // filter active even when delta=0).
+    if (!ar->compensation_active) {
+        uint32_t flushed_samples = 0;
+        if (ar->swr_used) {
+            int64_t delay = swr_get_delay(swr_ctx, ar->sample_rate);
+            if (delay > 0) {
+                int flush_cap = (int) delay + 64;
+                uint8_t *flush_buf =
+                    sc_audio_regulator_get_swr_buf(ar, flush_cap);
+                if (flush_buf) {
+                    int f = swr_convert(swr_ctx, &flush_buf, flush_cap,
+                                        NULL, 0);
+                    if (f > 0) {
+                        flushed_samples = MIN((uint32_t) f,
+                                              (uint32_t) flush_cap);
+                    }
+                }
+            }
+            sc_audio_regulator_reset_swr(ar);
+            if (flushed_samples) {
+                sc_audiobuf_write(&ar->buf, ar->swr_buf, flushed_samples);
+            }
+        }
+
+        if (!ar->swr_used) {
+            int nb_channels = frame->ch_layout.nb_channels;
+            if (frame->format == AV_SAMPLE_FMT_FLT) {
+                out_data = frame->data[0];
+                samples = input_samples;
+            } else if (frame->format == AV_SAMPLE_FMT_FLTP && nb_channels == 2) {
+                uint8_t *buf =
+                    sc_audio_regulator_get_swr_buf(ar, input_samples);
+                if (!buf) {
+                    return false;
+                }
+                const float *restrict src_l = (const float *) frame->data[0];
+                const float *restrict src_r = (const float *) frame->data[1];
+                float *restrict dst = (float *) buf;
+                for (uint32_t i = 0; i < input_samples; ++i) {
+                    dst[2 * i] = src_l[i];
+                    dst[2 * i + 1] = src_r[i];
+                }
+                out_data = buf;
+                samples = input_samples;
+            } else if (frame->format == AV_SAMPLE_FMT_S16) {
+                uint8_t *buf =
+                    sc_audio_regulator_get_swr_buf(ar, input_samples);
+                if (!buf) {
+                    return false;
+                }
+                const int16_t *restrict src = (const int16_t *) frame->data[0];
+                float *restrict dst = (float *) buf;
+                size_t total = (size_t) input_samples * (size_t) nb_channels;
+                const float scale = 1.0f / 32768.0f;
+                for (size_t i = 0; i < total; ++i) {
+                    dst[i] = (float) src[i] * scale;
+                }
+                out_data = buf;
+                samples = input_samples;
+            }
+        }
     }
 
-    int ret = swr_convert(swr_ctx, &swr_buf, dst_nb_samples,
-                          (const uint8_t **) frame->data, frame->nb_samples);
-    if (ret < 0) {
-        LOGE("Resampling failed: %s", av_err2str(ret));
-        return false;
-    }
+    if (!out_data) {
+        int64_t swr_delay = swr_get_delay(swr_ctx, ar->sample_rate);
+        // No need to av_rescale_rnd(), input and output sample rates are the same.
+        // Add more space (256) for clock compensation.
+        int dst_nb_samples = swr_delay + frame->nb_samples + 256;
 
-    // swr_convert() returns the number of samples which would have been
-    // written if the buffer was big enough.
-    uint32_t samples = MIN(ret, dst_nb_samples);
+        uint8_t *swr_buf = sc_audio_regulator_get_swr_buf(ar, dst_nb_samples);
+        if (!swr_buf) {
+            return false;
+        }
+
+        int ret = swr_convert(swr_ctx, &swr_buf, dst_nb_samples,
+                              (const uint8_t **) frame->data, frame->nb_samples);
+        if (ret < 0) {
+            LOGE("Resampling failed: %s", av_err2str(ret));
+            return false;
+        }
+        if (ar->compensation_active) {
+            ar->swr_used = true;
+        }
+
+        // swr_convert() returns the number of samples which would have been
+        // written if the buffer was big enough.
+        samples = MIN(ret, dst_nb_samples);
+        out_data = swr_buf;
+    }
 #ifdef SC_AUDIO_REGULATOR_DEBUG
     LOGD("[Audio] %" PRIu32 " samples written to buffer", samples);
 #endif
@@ -200,14 +310,14 @@ sc_audio_regulator_push(struct sc_audio_regulator *ar, const AVFrame *frame) {
     if (samples > cap) {
         // Very very unlikely: a single resampled frame should never
         // exceed the audio buffer size (or something is very wrong).
-        // Ignore the first bytes in swr_buf to avoid memory corruption anyway.
-        swr_buf += TO_BYTES(samples - cap);
+        // Ignore the first bytes in out_data to avoid memory corruption anyway.
+        out_data += TO_BYTES(samples - cap);
         samples = cap;
     }
 
     uint32_t skipped_samples = 0;
 
-    uint32_t written = sc_audiobuf_write(&ar->buf, swr_buf, samples);
+    uint32_t written = sc_audiobuf_write(&ar->buf, out_data, samples);
     if (written < samples) {
         uint32_t remaining = samples - written;
 
@@ -217,7 +327,7 @@ sc_audio_regulator_push(struct sc_audio_regulator *ar, const AVFrame *frame) {
 
         // Retry with the lock
         written += sc_audiobuf_write(&ar->buf,
-                                     swr_buf + TO_BYTES(written),
+                                     out_data + TO_BYTES(written),
                                      remaining);
         if (written < samples) {
             remaining = samples - written;
@@ -231,7 +341,7 @@ sc_audio_regulator_push(struct sc_audio_regulator *ar, const AVFrame *frame) {
         if (written < samples) {
             // Now there is enough space
             uint32_t w = sc_audiobuf_write(&ar->buf,
-                                           swr_buf + TO_BYTES(written),
+                                           out_data + TO_BYTES(written),
                                            remaining);
             assert(w == remaining);
             (void) w;
@@ -249,11 +359,10 @@ sc_audio_regulator_push(struct sc_audio_regulator *ar, const AVFrame *frame) {
         max_buffered_samples = ar->target_buffering * 11 / 10
                              + 60 * ar->sample_rate / 1000 /* 60 ms */;
     } else {
-        // Playback not started yet, do not accumulate more than
-        // max_initial_buffering samples, this would cause unnecessary delay
-        // (and glitches to compensate) on start.
+        // Playback not started yet, allow enough headroom for audio stream
+        // startup/reopen without clipping the start of a sound burst.
         max_buffered_samples = ar->target_buffering
-                             + 10 * ar->sample_rate / 1000 /* 10 ms */;
+                             + 60 * ar->sample_rate / 1000 /* 60 ms */;
     }
 
     uint32_t can_read = sc_audiobuf_can_read(&ar->buf);
@@ -351,12 +460,15 @@ sc_audio_regulator_push(struct sc_audio_regulator *ar, const AVFrame *frame) {
              ar->target_buffering, avg, can_read, diff, ar->underflow_report);
         ar->underflow_report = 0;
 
-        int ret = swr_set_compensation(swr_ctx, diff, distance);
-        if (ret < 0) {
-            LOGW("Resampling compensation failed: %s", av_err2str(ret));
-            // not fatal
-        } else {
-            ar->compensation_active = diff != 0;
+        if (diff != 0 || ar->compensation_active) {
+            int comp_distance = diff != 0 ? distance : 0;
+            int ret = swr_set_compensation(swr_ctx, diff, comp_distance);
+            if (ret < 0) {
+                LOGW("Resampling compensation failed: %s", av_err2str(ret));
+                // not fatal
+            } else {
+                ar->compensation_active = diff != 0;
+            }
         }
     }
 
@@ -427,6 +539,7 @@ sc_audio_regulator_init(struct sc_audio_regulator *ar, size_t sample_size,
     atomic_init(&ar->underflow, 0);
     ar->underflow_report = 0;
     ar->compensation_active = false;
+    ar->swr_used = false;
     ar->next_expected_pts = 0;
 
     return true;
