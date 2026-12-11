@@ -17,4 +17,13 @@ public interface AudioCapture {
      * @return the number of bytes actually read.
      */
     int read(ByteBuffer outDirectBuffer, MediaCodec.BufferInfo outBufferInfo);
+
+    /**
+     * Read a chunk of {@link AudioConfig#MAX_READ_SIZE} samples, optionally
+     * skipping timestamp lookup and returning {@code outBufferInfo.size == 0}
+     * when the chunk contains exact digital silence.
+     */
+    default int read(ByteBuffer outDirectBuffer, MediaCodec.BufferInfo outBufferInfo, boolean dropSilence) {
+        return read(outDirectBuffer, outBufferInfo);
+    }
 }

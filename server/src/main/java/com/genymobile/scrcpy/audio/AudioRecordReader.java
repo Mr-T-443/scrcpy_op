@@ -26,10 +26,41 @@ public class AudioRecordReader {
         this.recorder = recorder;
     }
 
+    public static boolean isBufferSilent(ByteBuffer buf, int offset, int size) {
+        int end = offset + size;
+        int pos = offset;
+        int alignedEnd = end - 7;
+        while (pos < alignedEnd) {
+            if (buf.getLong(pos) != 0L) {
+                return false;
+            }
+            pos += 8;
+        }
+        while (pos < end) {
+            if (buf.get(pos) != 0) {
+                return false;
+            }
+            ++pos;
+        }
+        return true;
+    }
+
     @TargetApi(AndroidVersions.API_24_ANDROID_7_0)
     public int read(ByteBuffer outDirectBuffer, MediaCodec.BufferInfo outBufferInfo) {
+        return read(outDirectBuffer, outBufferInfo, false);
+    }
+
+    @TargetApi(AndroidVersions.API_24_ANDROID_7_0)
+    public int read(ByteBuffer outDirectBuffer, MediaCodec.BufferInfo outBufferInfo, boolean dropSilence) {
         int r = recorder.read(outDirectBuffer, AudioConfig.MAX_READ_SIZE);
         if (r <= 0) {
+            return r;
+        }
+
+        if (dropSilence && isBufferSilent(outDirectBuffer, 0, r)) {
+            // Skip AudioRecord.getTimestamp() JNI/AudioFlinger IPC while silent
+            nextPts = 0;
+            outBufferInfo.set(0, 0, 0, 0);
             return r;
         }
 
@@ -41,7 +72,9 @@ public class AudioRecordReader {
             previousRecorderTimestamp = timestamp.nanoTime;
         } else {
             if (nextPts == 0) {
-                Ln.w("Could not get initial audio timestamp");
+                if (previousPts == 0) {
+                    Ln.w("Could not get initial audio timestamp");
+                }
                 nextPts = System.nanoTime() / 1000;
             }
             // compute from previous timestamp and packet size

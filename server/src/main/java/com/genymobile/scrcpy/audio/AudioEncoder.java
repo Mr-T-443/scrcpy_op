@@ -99,25 +99,6 @@ public final class AudioEncoder implements AsyncProcessor {
         return format;
     }
 
-    private static boolean isBufferSilent(ByteBuffer buf, int offset, int size) {
-        int end = offset + size;
-        int pos = offset;
-        int alignedEnd = end - 7;
-        while (pos < alignedEnd) {
-            if (buf.getLong(pos) != 0L) {
-                return false;
-            }
-            pos += 8;
-        }
-        while (pos < end) {
-            if (buf.get(pos) != 0) {
-                return false;
-            }
-            ++pos;
-        }
-        return true;
-    }
-
     @TargetApi(AndroidVersions.API_24_ANDROID_7_0)
     private void inputThread(MediaCodec mediaCodec, AudioCapture capture) throws IOException, InterruptedException {
         try {
@@ -147,18 +128,22 @@ public final class AudioEncoder implements AsyncProcessor {
             }
 
             heldBuffer.clear();
-            int r = capture.read(heldBuffer, bufferInfo);
+            boolean canDropSilence = blocksSent >= INITIAL_PASS_BLOCKS && consecutiveSilentBlocks >= SILENCE_HANGOVER_BLOCKS;
+            int r = capture.read(heldBuffer, bufferInfo, canDropSilence);
             if (r <= 0) {
                 throw new IOException("Could not read audio: " + r);
             }
+            if (bufferInfo.size == 0) {
+                // Exact digital silence past hangover: AudioRecordReader already
+                // skipped AudioRecord.getTimestamp(); reuse heldBuffer directly.
+                continue;
+            }
 
-            if (isBufferSilent(heldBuffer, bufferInfo.offset, bufferInfo.size)) {
+            if (canDropSilence) {
+                // Reader returned non-silent audio while in dropSilence mode
+                consecutiveSilentBlocks = 0;
+            } else if (AudioRecordReader.isBufferSilent(heldBuffer, bufferInfo.offset, bufferInfo.size)) {
                 ++consecutiveSilentBlocks;
-                if (blocksSent >= INITIAL_PASS_BLOCKS && consecutiveSilentBlocks > SILENCE_HANGOVER_BLOCKS) {
-                    // Exact digital silence past hangover: reuse the held input
-                    // buffer on the next read without waking MediaCodec/C2.
-                    continue;
-                }
             } else {
                 consecutiveSilentBlocks = 0;
             }

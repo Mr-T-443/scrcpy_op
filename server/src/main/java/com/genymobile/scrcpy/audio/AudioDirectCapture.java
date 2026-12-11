@@ -139,4 +139,10 @@ public class AudioDirectCapture implements AudioCapture {
     public int read(ByteBuffer outDirectBuffer, MediaCodec.BufferInfo outBufferInfo) {
         return reader.read(outDirectBuffer, outBufferInfo);
     }
+
+    @Override
+    @TargetApi(AndroidVersions.API_24_ANDROID_7_0)
+    public int read(ByteBuffer outDirectBuffer, MediaCodec.BufferInfo outBufferInfo, boolean dropSilence) {
+        return reader.read(outDirectBuffer, outBufferInfo, dropSilence);
+    }
 }
